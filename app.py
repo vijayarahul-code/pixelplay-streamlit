@@ -64,8 +64,7 @@ def phase_for(event: dict, now: float) -> tuple[str, int]:
 
 @st.cache_data(ttl=3600, max_entries=100)
 def load_clue_image(event_id: str, question_id: str, updated_at: float) -> bytes:
-    question = db.get_question(event_id, question_id)
-    return bytes(question["image_data"]) if question and question.get("image_data") else b""
+    return db.get_question_image(event_id, question_id)
 
 
 def _recover_participant() -> None:

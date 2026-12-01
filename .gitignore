@@ -3,3 +3,9 @@ __pycache__/
 .streamlit/secrets.toml
 data/
 .venv/
+.env
+.env.local
+.env.*.local
+.neon
+node_modules/
+.codex-tmp/

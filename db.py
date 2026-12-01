@@ -10,6 +10,14 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import streamlit as st
+from dotenv import load_dotenv
+from botocore.config import Config as S3Config
+
+# Neon CLI writes local service variables to .env.local. Load the file for
+# local Streamlit runs; deployed hosts should set the same variables directly.
+_PROJECT_DIR = Path(__file__).resolve().parent
+load_dotenv(_PROJECT_DIR / ".env.local")
+load_dotenv(_PROJECT_DIR / ".env")
 
 DB_PATH = Path(os.getenv("PIXELPLAY_DB_PATH", Path(__file__).parent / "data" / "pixelplay.sqlite"))
 
@@ -32,6 +40,62 @@ def _pool(url: str):
         conninfo=url, min_size=1, max_size=20,
         kwargs={"row_factory": dict_row}, open=True, timeout=15,
     )
+
+
+def _object_storage_enabled() -> bool:
+    return all(_setting(name) for name in (
+        "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL_S3", "AWS_REGION",
+    ))
+
+
+def _setting(name: str, default: str = "") -> str:
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+    try:
+        return str(st.secrets.get(name, default)).strip()
+    except Exception:
+        return default
+
+
+def _s3_credentials() -> tuple[str, str, str, str]:
+    return (
+        _setting("AWS_ENDPOINT_URL_S3"), _setting("AWS_REGION"),
+        _setting("AWS_ACCESS_KEY_ID"), _setting("AWS_SECRET_ACCESS_KEY"),
+    )
+
+
+@st.cache_resource
+def _s3_client(endpoint: str, region: str, access_key: str, secret_key: str):
+    import boto3
+    return boto3.client(
+        "s3", endpoint_url=endpoint, region_name=region,
+        aws_access_key_id=access_key, aws_secret_access_key=secret_key,
+        config=S3Config(s3={"addressing_style": "path"}, retries={"max_attempts": 3, "mode": "standard"}),
+    )
+
+
+def _image_bucket() -> str:
+    return _setting("PIXELPLAY_IMAGE_BUCKET", "uploads") or "uploads"
+
+
+def _upload_image(key: str, image: bytes, mime: str) -> None:
+    client = _s3_client(*_s3_credentials())
+    client.put_object(Bucket=_image_bucket(), Key=key, Body=image, ContentType=mime)
+
+
+def _download_image(key: str) -> bytes:
+    client = _s3_client(*_s3_credentials())
+    response = client.get_object(Bucket=_image_bucket(), Key=key)
+    with response["Body"] as body:
+        return body.read()
+
+
+def _delete_image(key: str | None) -> None:
+    if not key or not _object_storage_enabled():
+        return
+    client = _s3_client(*_s3_credentials())
+    client.delete_object(Bucket=_image_bucket(), Key=key)
 
 
 @contextmanager
@@ -90,7 +154,7 @@ def init_db() -> None:
         f"""CREATE TABLE IF NOT EXISTS questions (
             id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
             position INTEGER NOT NULL, prompt TEXT NOT NULL, correct_answer TEXT NOT NULL,
-            image_data {image_type} NOT NULL, image_mime TEXT NOT NULL,
+            image_data {image_type}, image_object_key TEXT, image_mime TEXT NOT NULL,
             created_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS participants (
             id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
@@ -111,6 +175,13 @@ def init_db() -> None:
     with _connection() as conn:
         for statement in statements:
             conn.execute(statement)
+        if _database_url():
+            conn.execute("ALTER TABLE questions ADD COLUMN IF NOT EXISTS image_object_key TEXT")
+            conn.execute("ALTER TABLE questions ALTER COLUMN image_data DROP NOT NULL")
+        else:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(questions)").fetchall()}
+            if "image_object_key" not in columns:
+                conn.execute("ALTER TABLE questions ADD COLUMN image_object_key TEXT")
 
 
 def create_event(title: str, code: str, max_participants: int = 40) -> dict[str, Any]:
@@ -136,39 +207,76 @@ def get_event_by_code(code: str) -> dict[str, Any] | None:
 
 
 def list_questions(event_id: str, include_images: bool = False) -> list[dict[str, Any]]:
-    columns = "*" if include_images else "id, event_id, position, prompt, correct_answer, image_mime, created_at, updated_at"
-    return _all(f"SELECT {columns} FROM questions WHERE event_id = ? ORDER BY position, created_at", (event_id,))
+    columns = "*" if include_images else "id, event_id, position, prompt, correct_answer, image_object_key, image_mime, created_at, updated_at"
+    rows = _all(f"SELECT {columns} FROM questions WHERE event_id = ? ORDER BY position, created_at", (event_id,))
+    if include_images:
+        for row in rows:
+            if row.get("image_object_key"):
+                row["image_data"] = _download_image(row["image_object_key"])
+    return rows
 
 
 def get_question(event_id: str, question_id: str) -> dict[str, Any] | None:
     return _one("SELECT * FROM questions WHERE event_id = ? AND id = ?", (event_id, question_id))
 
 
-def create_question(event_id: str, prompt: str, answer: str, image: bytes, mime: str) -> None:
-    now = time.time()
-    _execute(
-        """INSERT INTO questions (id, event_id, position, prompt, correct_answer, image_data, image_mime, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (uuid.uuid4().hex, event_id, len(list_questions(event_id)), prompt, answer, image, mime, now, now),
+def get_question_image(event_id: str, question_id: str) -> bytes:
+    row = _one(
+        "SELECT image_data, image_object_key FROM questions WHERE event_id = ? AND id = ?",
+        (event_id, question_id),
     )
+    if not row:
+        return b""
+    if row.get("image_object_key"):
+        return _download_image(row["image_object_key"])
+    return bytes(row["image_data"]) if row.get("image_data") else b""
+
+
+def create_question(event_id: str, prompt: str, answer: str, image: bytes, mime: str) -> None:
+    now, question_id = time.time(), uuid.uuid4().hex
+    image_key = f"clues/{event_id}/{question_id}" if _database_url() and _object_storage_enabled() else None
+    if image_key:
+        _upload_image(image_key, image, mime)
+    try:
+        _execute(
+            """INSERT INTO questions (id, event_id, position, prompt, correct_answer, image_data, image_object_key, image_mime, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (question_id, event_id, len(list_questions(event_id)), prompt, answer, None if image_key else image, image_key, mime, now, now),
+        )
+    except Exception:
+        _delete_image(image_key)
+        raise
 
 
 def update_question(question_id: str, prompt: str, answer: str, image: bytes | None, mime: str | None, event_id: str) -> None:
     now = time.time()
+    old = get_question(event_id, question_id)
     if image is None:
         _execute(
             "UPDATE questions SET prompt = ?, correct_answer = ?, updated_at = ? WHERE id = ? AND event_id = ?",
             (prompt, answer, now, question_id, event_id),
         )
     else:
-        _execute(
-            "UPDATE questions SET prompt = ?, correct_answer = ?, image_data = ?, image_mime = ?, updated_at = ? WHERE id = ? AND event_id = ?",
-            (prompt, answer, image, mime or "image/webp", now, question_id, event_id),
-        )
+        image_key = f"clues/{event_id}/{uuid.uuid4().hex}" if _database_url() and _object_storage_enabled() else None
+        if image_key:
+            _upload_image(image_key, image, mime or "image/webp")
+        try:
+            _execute(
+                "UPDATE questions SET prompt = ?, correct_answer = ?, image_data = ?, image_object_key = ?, image_mime = ?, updated_at = ? WHERE id = ? AND event_id = ?",
+                (prompt, answer, None if image_key else image, image_key, mime or "image/webp", now, question_id, event_id),
+            )
+        except Exception:
+            _delete_image(image_key)
+            raise
+        if old:
+            _delete_image(old.get("image_object_key"))
 
 
 def delete_question(event_id: str, question_id: str) -> None:
+    old = get_question(event_id, question_id)
     _execute("DELETE FROM questions WHERE event_id = ? AND id = ?", (event_id, question_id))
+    if old:
+        _delete_image(old.get("image_object_key"))
     with _connection() as conn:
         for position, row in enumerate(list_questions(event_id)):
             conn.execute(_sql("UPDATE questions SET position = ? WHERE id = ?"), (position, row["id"]))
